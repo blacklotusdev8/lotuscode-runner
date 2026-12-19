@@ -347,7 +347,7 @@ jobs:
             api /agent/turn "$(jq -n --arg run "$PANEL_RUN" --arg turn "$TID" --arg state "$state" --arg model "$used" \
               --arg report "$(cat "$RUNNER_TEMP/agent.txt" 2>/dev/null)" --arg session "$SESSION_ID" --argjson dur "$dur" \
               --arg tx "$(cat "$RUNNER_TEMP/tx.json")" --arg title "$title" --arg branch "$BRANCH" --arg pr "$PR_URL" \
-              '{run:$run,turn:$turn,state:$state,model:$model,report:$report,session:$session,duration:$dur,transcript:$tx,title:$title,branch:$branch,pr:$pr}') >/dev/null
+              '{run:$run,turn:$turn,state:$state,model:$model,report:$report,session:$session,duration:$dur,transcript:$tx,title:$title,branch:$branch,pr:$pr}')" >/dev/null
             if [ -n "$TG_TOKEN" ] && [ -n "$TG_CHAT" ]; then
               local MSG
               MSG="$(printf '%s\n\n%s' "$(head -c 3500 "$RUNNER_TEMP/agent.txt" 2>/dev/null)" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")"
