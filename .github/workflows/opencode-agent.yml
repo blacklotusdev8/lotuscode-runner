@@ -341,11 +341,19 @@ jobs:
                 echo "turn budget reached"; break
               fi
               echo "--- $m"
+              # Attempt ledger: one short line per attempt to the panel, so "trying model X" and a failed
+              # attempt are both visible live. Cheap on purpose: at most four lines per turn, no request text.
+              AT="$RUNNER_TEMP/attempts.txt"
+              ASTART=$(date +%s)
+              printf '%s trying %s (attempt %s)\n' "$(date -u +%H:%M:%SZ)" "$m" "$tries" >> "$AT"
+              api /log "$(jq -n --arg id "$PANEL_RUN" --arg log "$(tail -c 4000 "$AT")" '{id:$id,log:$log}')" >/dev/null
               local SESS=()
               [ -n "$SESSION_ID" ] && SESS=(--session "$SESSION_ID")
               PANEL_KEY="${PANEL_RUN}.${TID}" timeout -k 10 600 opencode run --standalone --auto --archived "${SESS[@]}" --model "$m" --agent "$AGENT" --format json "$FULL" \
                 2> "$RUNNER_TEMP/agent.err" | tee "$RUNNER_TEMP/agent.ndjson" | PANEL_KEY="${PANEL_RUN}.${TID}" node "$RUNNER_TEMP/forward.js"
               rc=${PIPESTATUS[0]}
+              printf '%s %s rc=%s after %ss\n' "$(date -u +%H:%M:%SZ)" "$m" "$rc" "$(( $(date +%s) - ASTART ))" >> "$AT"
+              api /log "$(jq -n --arg id "$PANEL_RUN" --arg log "$(tail -c 4000 "$AT")" '{id:$id,log:$log}')" >/dev/null
               if [ "$rc" = "0" ]; then used="$m"; break; fi
               if [ "$rc" = "124" ]; then echo "$m timed out"; else
                 MS_W=$(grep -o '"retryAfterMs":[0-9]*' "$RUNNER_TEMP/agent.ndjson" 2>/dev/null | head -1 | cut -d: -f2)
