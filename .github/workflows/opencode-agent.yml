@@ -320,6 +320,7 @@ jobs:
           one_turn() {   # $1 text, $2 model csv (empty = walk the default list), $3 turn id
             local REQ="$1" LIST="$2" TID="$3" CTX="$4"
             local tstart=$(date +%s) rc=1 used="" waitm="" m
+            echo "one_turn enter: turn=${TID:-none} model=${LIST:-default}"
             : > "$RUNNER_TEMP/agent.ndjson"
             if [ -n "$TID" ]; then
               api /agent/beat "{\"run\":\"$PANEL_RUN\",\"turn\":\"$TID\"}" >/dev/null
@@ -393,10 +394,38 @@ jobs:
             if [ -n "$TID" ]; then
               TEXT=$(printf '%s' "$RESP" | jq -r '.turn.text // ""')
               TMODEL=$(printf '%s' "$RESP" | jq -r '.turn.model // ""')
-              echo "turn $TID"
+              # The claim and the entry into one_turn both carry the same id, so a turn the panel handed over
+              # and the runner never ran is visible instead of looking like an idle poll. The claim also goes to
+              # the panel's run log, because that is the only place it can be seen while the session is up.
+              echo "turn claimed: $TID"
+              printf '%s turn claimed: %s\n' "$(date -u +%H:%M:%SZ)" "$TID" >> "$RUNNER_TEMP/attempts.txt"
+              api /log "$(jq -n --arg id "$PANEL_RUN" --arg log "$(tail -c 4000 "$RUNNER_TEMP/attempts.txt")" '{id:$id,log:$log}')" >/dev/null
               one_turn "$TEXT" "$TMODEL" "$TID" ""
+              echo "turn done: $TID rc=$LAST_RC model=$LAST_MODEL"
               publish
             else
+              # {"none":true} is the panel saying there is nothing to run. Any other answer that carried no turn
+              # id is a response the runner could not read: retry once, then say so loudly instead of polling.
+              case "$RESP" in
+                *'"none":true'*) : ;;
+                *)
+                  echo "unreadable /agent/next response, retrying once: $RESP"
+                  RESP=$(api /agent/next "{\"run\":\"$PANEL_RUN\"}")
+                  TID=$(printf '%s' "$RESP" | jq -r '.turn.id // empty' 2>/dev/null)
+                  if [ -n "$TID" ]; then
+                    TEXT=$(printf '%s' "$RESP" | jq -r '.turn.text // ""')
+                    TMODEL=$(printf '%s' "$RESP" | jq -r '.turn.model // ""')
+                    echo "turn claimed on retry: $TID"
+                    one_turn "$TEXT" "$TMODEL" "$TID" ""
+                    echo "turn done: $TID rc=$LAST_RC model=$LAST_MODEL"
+                    publish
+                  else
+                    echo "the panel answered without a turn id twice; not polling silently: $RESP"
+                    printf '%s /agent/next answered without a turn id: %s\n' "$(date -u +%H:%M:%SZ)" "$(printf '%s' "$RESP" | head -c 300)" >> "$RUNNER_TEMP/attempts.txt"
+                    api /log "$(jq -n --arg id "$PANEL_RUN" --arg log "$(tail -c 4000 "$RUNNER_TEMP/attempts.txt")" '{id:$id,log:$log}')" >/dev/null
+                  fi
+                  ;;
+              esac
               sleep 4
             fi
           done
