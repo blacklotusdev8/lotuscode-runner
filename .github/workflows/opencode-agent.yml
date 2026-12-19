@@ -139,6 +139,10 @@ jobs:
           git remote add origin "https://x-access-token:${TOKEN}@github.com/blacklotusdev8/${TARGET_REPO}.git"
           git fetch -q origin "${BASE_REF}"
           git checkout -q FETCH_HEAD
+          # Two fixed refs the agent can read when a run is asked to merge two versions of the same file.
+          # Optional on purpose: a missing branch must not fail the checkout.
+          git fetch -q origin "refs/heads/agent/50520161942:merge-a" 2>/dev/null || true
+          git fetch -q origin "refs/heads/agent/50522678280:merge-b" 2>/dev/null || true
           git remote remove origin
           echo "checked out $(git rev-parse HEAD)"
 
@@ -291,6 +295,16 @@ jobs:
             DEL=$(git diff --cached --diff-filter=D --name-only | wc -l)
             if [ "$DEL" -gt 5 ]; then echo "refusing: $DEL deletions"; return 1; fi
             git commit -q -m "agent: run ${GITHUB_RUN_ID} turn ${TURNS}"
+            # Nothing lands on the base branch unless it compiles. The commit stays local when it does not,
+            # and the report says so instead of the panel quietly claiming success.
+            if [ -f Cargo.toml ]; then
+              if ! timeout 900 cargo check --quiet 2> "$RUNNER_TEMP/cargo.err"; then
+                echo "refusing: the tree does not compile"
+                tail -40 "$RUNNER_TEMP/cargo.err"
+                return 1
+              fi
+              echo "cargo check passed"
+            fi
             REMOTE="https://x-access-token:${TOKEN}@github.com/blacklotusdev8/${TARGET_REPO}.git"
             i=0
             while [ "$i" -lt 3 ]; do
