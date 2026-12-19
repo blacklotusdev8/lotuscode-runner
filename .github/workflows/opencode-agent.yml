@@ -1,4 +1,7 @@
 name: opencode-agent
+# The run's display name is the panel's run id and nothing else. It is how the panel finds this exact
+# run in the Actions API when the user presses Stop, and it carries no request text.
+run-name: lotus-${{ inputs.panel_run || github.event.client_payload.panel_run }}
 # A SILENT runner for private code. This repo is public, so every byte this workflow prints is published.
 # The design is therefore structural, not redacted: every step redirects its own stdout and stderr into
 # $RUNNER_TEMP/ci.log at the top, so the public log carries step names, pass/fail and exit codes and nothing
