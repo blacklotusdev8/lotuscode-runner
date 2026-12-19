@@ -335,7 +335,7 @@ jobs:
               echo "--- $m"
               local SESS=()
               [ -n "$SESSION_ID" ] && SESS=(--session "$SESSION_ID")
-              PANEL_KEY="${PANEL_RUN}.${TID}" timeout -k 10 900 opencode run --standalone --auto --archived "${SESS[@]}" --model "$m" --agent "$AGENT" --format json "$FULL" \
+              PANEL_KEY="${PANEL_RUN}.${TID}" timeout -k 10 600 opencode run --standalone --auto --archived "${SESS[@]}" --model "$m" --agent "$AGENT" --format json "$FULL" \
                 2> "$RUNNER_TEMP/agent.err" | tee "$RUNNER_TEMP/agent.ndjson" | PANEL_KEY="${PANEL_RUN}.${TID}" node "$RUNNER_TEMP/forward.js"
               rc=${PIPESTATUS[0]}
               if [ "$rc" = "0" ]; then used="$m"; break; fi
