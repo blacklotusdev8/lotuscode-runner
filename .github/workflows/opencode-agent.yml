@@ -329,9 +329,17 @@ jobs:
             FULL="$(printf '%s\n\n%s' "$FULL" "When you are done, end with a short report for someone reading this on a phone: what you changed and why, file by file, in plain language and in the language of the request above. No diff, no code blocks, no file contents, no credentials.")"
             [ -z "$LIST" ] && LIST="$MODEL"
             IFS=',' read -ra MS <<< "$LIST"
+            local tries=0
             for m in "${MS[@]}"; do
               m="$(printf '%s' "$m" | tr -d ' ')"
               [ -z "$m" ] && continue
+              # One turn has a budget: four models or 25 minutes, whichever comes first. The panel closes a
+              # turn it has not heard from for 35 minutes, so the walk has to stop before that, not after ten
+              # ten-minute attempts.
+              tries=$((tries+1))
+              if [ "$tries" -gt 4 ] || [ $(( $(date +%s) - tstart )) -gt 1500 ]; then
+                echo "turn budget reached"; break
+              fi
               echo "--- $m"
               local SESS=()
               [ -n "$SESSION_ID" ] && SESS=(--session "$SESSION_ID")
