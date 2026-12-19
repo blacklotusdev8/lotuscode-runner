@@ -146,7 +146,7 @@ jobs:
         run: |
           exec >> "$RUNNER_TEMP/ci.log" 2>&1
           echo "BASE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-          echo "BRANCH=agent/${GITHUB_RUN_ID}" >> "$GITHUB_ENV"
+          echo "BRANCH=${BASE_REF}" >> "$GITHUB_ENV"
           REQUEST=$(jq -r '.inputs.request // .client_payload.request // ""' "$GITHUB_EVENT_PATH")
           if [ -z "$REQUEST" ]; then exit 1; fi
           echo "request bytes: $(printf '%s' "$REQUEST" | wc -c)"
@@ -283,28 +283,25 @@ jobs:
           process.stdin.on("end",function(){if(partial.trim())buf.push(partial);clearInterval(iv);flush();chain.then(function(){setTimeout(function(){process.exit(0)},200)})});
           JS
           api() { curl -s -X POST "$PANEL$1" -H "X-Panel-Secret: $PANEL_SECRET" -H 'content-type: application/json' --data-binary "$2"; }
+          # Committed straight to the base branch: no branch, no pull request. Each turn is its own commit, so
+          # the history still says what each turn did and can be reverted on its own.
           publish() {
             [ -z "$(git status --porcelain)" ] && return 0
-            git checkout -q -B "$BRANCH"
             git add -A
             DEL=$(git diff --cached --diff-filter=D --name-only | wc -l)
             if [ "$DEL" -gt 5 ]; then echo "refusing: $DEL deletions"; return 1; fi
             git commit -q -m "agent: run ${GITHUB_RUN_ID} turn ${TURNS}"
-            if git push -q "https://x-access-token:${TOKEN}@github.com/blacklotusdev8/${TARGET_REPO}.git" "HEAD:refs/heads/${BRANCH}"; then echo "pushed $BRANCH"; else echo "push failed"; fi
-            if [ -z "$PR_URL" ]; then
-              {
-                echo "## What the agent did"
-                echo
-                head -c 5000 "$RUNNER_TEMP/agent.txt" 2>/dev/null || echo "(no report)"
-                echo
-                echo "---"
-                echo "This is the live session for this chat: more turns land on the same branch."
-                echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-              } > "$RUNNER_TEMP/pr-body.md"
-              if gh pr create --repo "blacklotusdev8/${TARGET_REPO}" --base "$BASE_REF" --head "$BRANCH" --title "agent: run ${GITHUB_RUN_ID}" --body-file "$RUNNER_TEMP/pr-body.md" > "$RUNNER_TEMP/pr.txt" 2>&1; then
-                PR_URL=$(cat "$RUNNER_TEMP/pr.txt"); echo "pr created"
-              fi
-            fi
+            REMOTE="https://x-access-token:${TOKEN}@github.com/blacklotusdev8/${TARGET_REPO}.git"
+            i=0
+            while [ "$i" -lt 3 ]; do
+              i=$((i+1))
+              if git push -q "$REMOTE" "HEAD:refs/heads/${BASE_REF}"; then echo "pushed to ${BASE_REF}"; return 0; fi
+              # Another live session may have pushed first: take its commit and put ours on top.
+              git pull -q --rebase "$REMOTE" "${BASE_REF}" || { git rebase --abort; }
+              sleep 2
+            done
+            echo "push to ${BASE_REF} failed"
+            return 1
           }
           one_turn() {   # $1 text, $2 model csv (empty = walk the default list), $3 turn id
             local REQ="$1" LIST="$2" TID="$3" CTX="$4"
