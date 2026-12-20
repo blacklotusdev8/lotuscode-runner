@@ -344,6 +344,8 @@ jobs:
             local BEAT_PID=$!
             IFS=',' read -ra MS <<< "$LIST"
             local tries=0
+            local PASS=0
+            while :; do
             for m in "${MS[@]}"; do
               [ -n "$used" ] && break
               m="$(printf '%s' "$m" | tr -d ' ')"
@@ -368,14 +370,37 @@ jobs:
               PANEL_KEY="${PANEL_RUN}.${TID}" timeout -k 10 "$ATTEMPT_CAP" opencode run --standalone --auto --archived "${SESS[@]}" --model "$m" --agent "$AGENT" --format json "$FULL" \
                 2> "$RUNNER_TEMP/agent.err" | tee "$RUNNER_TEMP/agent.ndjson" | PANEL_KEY="${PANEL_RUN}.${TID}" node "$RUNNER_TEMP/forward.js"
               rc=${PIPESTATUS[0]}
-              printf '%s %s rc=%s after %ss\n' "$(date -u +%H:%M:%SZ)" "$m" "$rc" "$(( $(date +%s) - ASTART ))" >> "$AT"
+              local AELAPSED=$(( $(date +%s) - ASTART ))
+              # 124 is ambiguous: our `timeout` kills the process with it, and opencode exits with it itself when
+              # its model request gives up. Ours can only land at the ceiling, so anything much earlier is the
+              # model's own surrender, and the two read differently in the log.
+              if [ "$rc" = "124" ]; then
+                if [ "$AELAPSED" -ge $(( ATTEMPT_CAP - 5 )) ]; then
+                  printf '%s %s hit our %ss ceiling\n' "$(date -u +%H:%M:%SZ)" "$m" "$ATTEMPT_CAP" >> "$AT"
+                else
+                  printf '%s %s gave up after %ss (opencode exit 124, not our ceiling)\n' "$(date -u +%H:%M:%SZ)" "$m" "$AELAPSED" >> "$AT"
+                fi
+              fi
+              printf '%s %s rc=%s after %ss\n' "$(date -u +%H:%M:%SZ)" "$m" "$rc" "$AELAPSED" >> "$AT"
               api /log "$(jq -n --arg id "$PANEL_RUN" --arg log "$(tail -c 4000 "$AT")" '{id:$id,log:$log}')" >/dev/null
               if [ "$rc" = "0" ]; then used="$m"; break; fi
               MODEL_FAILS[$m]=$(( ${MODEL_FAILS[$m]:-0} + 1 ))
-              if [ "$rc" = "124" ]; then echo "$m timed out"; else
+              if [ "$rc" = "124" ]; then echo "$m did not finish"; else
                 MS_W=$(grep -o '"retryAfterMs":[0-9]*' "$RUNNER_TEMP/agent.ndjson" 2>/dev/null | head -1 | cut -d: -f2)
                 [ -n "$MS_W" ] && waitm=$(( MS_W / 60000 ))
               fi
+            done
+            # A turn asked for one model by name and that model gave up: rather than close with a fragment, walk
+            # the default list once so the message still gets an answer.
+            [ -n "$used" ] && break
+            [ "$PASS" = "1" ] && break
+            [ "$LIST" = "$MODEL" ] && break
+            PASS=1
+            LIST="$MODEL"
+            IFS=',' read -ra MS <<< "$LIST"
+            AT="$RUNNER_TEMP/attempts.txt"
+            printf '%s chosen model gave up; falling back to the default list\n' "$(date -u +%H:%M:%SZ)" >> "$AT"
+            api /log "$(jq -n --arg id "$PANEL_RUN" --arg log "$(tail -c 4000 "$AT")" '{id:$id,log:$log}')" >/dev/null
             done
             jq -r 'select(.type=="text") | .part.text // empty' "$RUNNER_TEMP/agent.ndjson" 2>/dev/null | tail -c 6000 > "$RUNNER_TEMP/agent.txt"
             local sid=$(jq -r 'select(.part.sessionID!=null)|.part.sessionID' "$RUNNER_TEMP/agent.ndjson" 2>/dev/null | head -1)
