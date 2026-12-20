@@ -97,6 +97,11 @@ on:
         required: false
         type: string
         default: ""
+      images:
+        description: "Ids of the files the user attached in the panel, comma separated (leave empty for none)"
+        required: false
+        type: string
+        default: ""
   repository_dispatch:
     types: [opencode-request]
 
@@ -274,6 +279,7 @@ jobs:
           REQ0=$(jq -r '.inputs.request // .client_payload.request // ""' "$GITHUB_EVENT_PATH")
           CTX0=$(jq -r '.inputs.context // .client_payload.context // ""' "$GITHUB_EVENT_PATH")
           TURN0=$(jq -r '.inputs.turn // .client_payload.turn // ""' "$GITHUB_EVENT_PATH")
+          IMGS0=$(jq -r '.inputs.images // .client_payload.images // ""' "$GITHUB_EVENT_PATH")
           if [ -z "$REQ0" ]; then echo "no request in the event"; exit 1; fi
           # Forwards each turn's event stream to the panel as it runs, keyed by run.turn. Nothing is printed.
           cat > "$RUNNER_TEMP/forward.js" <<'JS'
@@ -492,7 +498,7 @@ jobs:
               curl -s -o /dev/null -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" --data-urlencode "chat_id=${TG_CHAT}" --data-urlencode "text=${MSG}"
             fi
           }
-          one_turn "$REQ0" "$MODEL" "$TURN0" "$CTX0"
+          one_turn "$REQ0" "$MODEL" "$TURN0" "$CTX0" "$IMGS0"
           publish
           while [ "$(date +%s)" -lt "$DEADLINE" ]; do
             api /agent/beat "{\"run\":\"$PANEL_RUN\"}" >/dev/null
