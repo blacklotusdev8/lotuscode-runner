@@ -35,6 +35,7 @@ on:
         type: choice
         options:
           - lotuscode-apps
+          - lotuscode-imgtest
           - opencode-sandbox
           - blacklotus_conquer
           - talaby
