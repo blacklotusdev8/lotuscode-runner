@@ -159,16 +159,6 @@ jobs:
         with:
           node-version: 22
 
-      - name: Install opencode
-        run: |
-          exec >> "$RUNNER_TEMP/ci.log" 2>&1
-          npm install --global "@opencode/cli@${OPENCODE_VERSION}"
-
-      - name: Setup hook
-        run: |
-          exec >> "$RUNNER_TEMP/ci.log" 2>&1
-          if [ -f .opencode/ci-setup.sh ]; then bash .opencode/ci-setup.sh; else echo "no setup hook"; fi
-
       - name: Cache
         uses: actions/cache@v4
         with:
@@ -180,6 +170,16 @@ jobs:
           key: opencode-agent-${{ hashFiles('.opencode/ci-setup.sh') }}-${{ github.run_id }}
           restore-keys: |
             opencode-agent-${{ hashFiles('.opencode/ci-setup.sh') }}-
+
+      - name: Install opencode
+        run: |
+          exec >> "$RUNNER_TEMP/ci.log" 2>&1
+          npm install --global "@opencode/cli@${OPENCODE_VERSION}"
+
+      - name: Setup hook
+        run: |
+          exec >> "$RUNNER_TEMP/ci.log" 2>&1
+          if [ -f .opencode/ci-setup.sh ]; then bash .opencode/ci-setup.sh; else echo "no setup hook"; fi
 
       - name: KVM
         if: inputs.android || github.event.client_payload.android == 'true'
