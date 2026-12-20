@@ -287,6 +287,9 @@ jobs:
           process.stdin.on("end",function(){if(partial.trim())buf.push(partial);clearInterval(iv);flush();chain.then(function(){setTimeout(function(){process.exit(0)},200)})});
           JS
           api() { curl -s -X POST "$PANEL$1" -H "X-Panel-Secret: $PANEL_SECRET" -H 'content-type: application/json' --data-binary "$2"; }
+          # Same call, body from a file. A turn's transcript is hundreds of kilobytes; as an argv it hits the
+          # kernel's argument limit and the call never leaves the runner.
+          api_file() { curl -s -X POST "$PANEL$1" -H "X-Panel-Secret: $PANEL_SECRET" -H 'content-type: application/json' --data-binary "@$2"; }
           # Committed straight to the base branch: no branch, no pull request. Each turn is its own commit, so
           # the history still says what each turn did and can be reverted on its own.
           publish() {
@@ -329,6 +332,11 @@ jobs:
             if [ -n "$CTX" ]; then FULL="$(printf 'Earlier in this conversation:\n%s\nNew message from the user:\n%s' "$CTX" "$REQ")"; fi
             FULL="$(printf '%s\n\n%s' "$FULL" "When you are done, end with a short report for someone reading this on a phone: what you changed and why, file by file, in plain language and in the language of the request above. No diff, no code blocks, no file contents, no credentials.")"
             [ -z "$LIST" ] && LIST="$MODEL"
+            # The panel calls a run dead after 150 s without a heartbeat, and one model attempt can run for ten
+            # minutes, so the beat has to come from inside the turn and not only from the loop between turns.
+            # Without this the panel announced "the runner stopped reporting" over turns that were still working.
+            ( while :; do api /agent/beat "{\"run\":\"$PANEL_RUN\"}" >/dev/null 2>&1; sleep 20; done ) &
+            local BEAT_PID=$!
             IFS=',' read -ra MS <<< "$LIST"
             local tries=0
             for m in "${MS[@]}"; do
@@ -372,10 +380,25 @@ jobs:
             LAST_RC=$rc; LAST_MODEL="$used"; TURNS=$((TURNS+1))
             local state=ok; [ "$rc" = "0" ] || state=failed
             head -c 400000 "$RUNNER_TEMP/agent.ndjson" > "$RUNNER_TEMP/tx.json" 2>/dev/null || : > "$RUNNER_TEMP/tx.json"
-            api /agent/turn "$(jq -n --arg run "$PANEL_RUN" --arg turn "$TID" --arg state "$state" --arg model "$used" \
-              --arg report "$(cat "$RUNNER_TEMP/agent.txt" 2>/dev/null)" --arg session "$SESSION_ID" --argjson dur "$dur" \
-              --arg tx "$(cat "$RUNNER_TEMP/tx.json")" --arg title "$title" --arg branch "$BRANCH" --arg pr "$PR_URL" \
-              '{run:$run,turn:$turn,state:$state,model:$model,report:$report,session:$session,duration:$dur,transcript:$tx,title:$title,branch:$branch,pr:$pr}')" >/dev/null
+            # --rawfile reads both big fields off disk, and the body goes to curl from a file too: with --arg the
+            # transcript landed in jq's argv and the kernel refused it ("Argument list too long"), so the turn
+            # never closed and the reply reached Telegram and nowhere else.
+            [ -f "$RUNNER_TEMP/agent.txt" ] || : > "$RUNNER_TEMP/agent.txt"
+            [ -f "$RUNNER_TEMP/tx.json" ] || : > "$RUNNER_TEMP/tx.json"
+            if jq -n --arg run "$PANEL_RUN" --arg turn "$TID" --arg state "$state" --arg model "$used" \
+              --rawfile report "$RUNNER_TEMP/agent.txt" --arg session "$SESSION_ID" --argjson dur "$dur" \
+              --rawfile tx "$RUNNER_TEMP/tx.json" --arg title "$title" --arg branch "$BRANCH" --arg pr "$PR_URL" \
+              '{run:$run,turn:$turn,state:$state,model:$model,report:$report,session:$session,duration:$dur,transcript:$tx,title:$title,branch:$branch,pr:$pr}' > "$RUNNER_TEMP/turn.json" 2>/dev/null; then
+              api_file /agent/turn "$RUNNER_TEMP/turn.json" >/dev/null
+            else
+              echo "could not build the turn body; sending it without the transcript"
+              jq -n --arg run "$PANEL_RUN" --arg turn "$TID" --arg state "$state" --arg model "$used" \
+                --rawfile report "$RUNNER_TEMP/agent.txt" --arg session "$SESSION_ID" --argjson dur "$dur" \
+                --arg title "$title" --arg branch "$BRANCH" --arg pr "$PR_URL" \
+                '{run:$run,turn:$turn,state:$state,model:$model,report:$report,session:$session,duration:$dur,title:$title,branch:$branch,pr:$pr}' > "$RUNNER_TEMP/turn.json" 2>/dev/null \
+                && api_file /agent/turn "$RUNNER_TEMP/turn.json" >/dev/null
+            fi
+            kill "$BEAT_PID" 2>/dev/null
             if [ -n "$TG_TOKEN" ] && [ -n "$TG_CHAT" ]; then
               local MSG
               MSG="$(printf '%s\n\n%s' "$(head -c 3500 "$RUNNER_TEMP/agent.txt" 2>/dev/null)" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")"
@@ -462,8 +485,9 @@ jobs:
             '{id:$id,state:$state,ended_reason:$reason,session:$session,model:$model,duration:$dur,turns:$turns,finished:true}')
           CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$PANEL/report" -H "X-Panel-Secret: $PANEL_SECRET" -H 'content-type: application/json' --data-binary "$BODY")
           echo "panel report: $CODE"
-          LOGBODY=$(jq -n --arg id "$PANEL_RUN" --arg log "$(tail -c 400000 "$RUNNER_TEMP/ci.log" 2>/dev/null)" '{id:$id,log:$log}')
-          LOGCODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$PANEL/log" -H "X-Panel-Secret: $PANEL_SECRET" -H 'content-type: application/json' --data-binary "$LOGBODY")
+          tail -c 400000 "$RUNNER_TEMP/ci.log" 2>/dev/null > "$RUNNER_TEMP/log.txt" || : > "$RUNNER_TEMP/log.txt"
+          jq -n --arg id "$PANEL_RUN" --rawfile log "$RUNNER_TEMP/log.txt" '{id:$id,log:$log}' > "$RUNNER_TEMP/logbody.json"
+          LOGCODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$PANEL/log" -H "X-Panel-Secret: $PANEL_SECRET" -H 'content-type: application/json' --data-binary "@$RUNNER_TEMP/logbody.json")
           echo "panel log: $LOGCODE"
 
       # The public summary carries metadata only: run id, turns, status, and where the private output is.
