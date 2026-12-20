@@ -265,6 +265,9 @@ jobs:
           # mid-work and the reply was a fragment. The 25 minute turn budget is what bounds a hanging model, and a
           # model that fails twice in a session is not tried again.
           ATTEMPT_CAP=600
+          # What a turn falls back to when the model asked for by name gives up: the three fastest measured free
+          # models, fastest first.
+          FALLBACK_LIST="opencode/subq-savant-1.4-free,opencode/muse-ember-1.1-free,opencode/deepseek-v4.1-flash-free"
           declare -A MODEL_FAILS=()
           TURNS=0; LAST_RC=1; LAST_MODEL=""; ENDED=""
           PR_URL=""
@@ -337,6 +340,7 @@ jobs:
             if [ -n "$CTX" ]; then FULL="$(printf 'Earlier in this conversation:\n%s\nNew message from the user:\n%s' "$CTX" "$REQ")"; fi
             FULL="$(printf '%s\n\n%s' "$FULL" "When you are done, end with a short report for someone reading this on a phone: what you changed and why, file by file, in plain language and in the language of the request above. No diff, no code blocks, no file contents, no credentials.")"
             [ -z "$LIST" ] && LIST="$MODEL"
+            local LIST_IN="$LIST"
             # The panel calls a run dead after 150 s without a heartbeat, and one model attempt can run for ten
             # minutes, so the beat has to come from inside the turn and not only from the loop between turns.
             # Without this the panel announced "the runner stopped reporting" over turns that were still working.
@@ -394,15 +398,20 @@ jobs:
             # the default list once so the message still gets an answer.
             [ -n "$used" ] && break
             [ "$PASS" = "1" ] && break
-            [ "$LIST" = "$MODEL" ] && break
+            [ "$LIST" = "$FALLBACK_LIST" ] && break
             PASS=1
-            LIST="$MODEL"
+            FELL_BACK=1
+            LIST="$FALLBACK_LIST"
             IFS=',' read -ra MS <<< "$LIST"
             AT="$RUNNER_TEMP/attempts.txt"
             printf '%s chosen model gave up; falling back to the default list\n' "$(date -u +%H:%M:%SZ)" >> "$AT"
             api /log "$(jq -n --arg id "$PANEL_RUN" --arg log "$(tail -c 4000 "$AT")" '{id:$id,log:$log}')" >/dev/null
             done
             jq -r 'select(.type=="text") | .part.text // empty' "$RUNNER_TEMP/agent.ndjson" 2>/dev/null | tail -c 6000 > "$RUNNER_TEMP/agent.txt"
+            # Say plainly when the answer came from a different model than the one asked for.
+            if [ "${FELL_BACK:-0}" = "1" ] && [ -n "$used" ] && [ "$used" != "$(printf '%s' "$1" | tr -d ' ')" ] && [ -n "$LIST_IN" ]; then
+              { printf '_%s gave up, so this answer is from %s._\n\n' "$LIST_IN" "$used"; cat "$RUNNER_TEMP/agent.txt"; } > "$RUNNER_TEMP/agent.tmp" && mv "$RUNNER_TEMP/agent.tmp" "$RUNNER_TEMP/agent.txt"
+            fi
             local sid=$(jq -r 'select(.part.sessionID!=null)|.part.sessionID' "$RUNNER_TEMP/agent.ndjson" 2>/dev/null | head -1)
             [ -n "$sid" ] && SESSION_ID="$sid"
             local title=""
