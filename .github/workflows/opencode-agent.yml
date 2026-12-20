@@ -261,6 +261,10 @@ jobs:
           START_EPOCH=$(date +%s)
           DEADLINE=$(( START_EPOCH + 21000 ))
           SESSION_ID="${SESSION_IN:-}"
+          # A model attempt gets 4 minutes: a fraction of the 25 minute turn budget, so a hanging model cannot
+          # eat the turn, and failures are remembered per session so it is not tried again.
+          ATTEMPT_CAP=240
+          declare -A MODEL_FAILS=()
           TURNS=0; LAST_RC=1; LAST_MODEL=""; ENDED=""
           PR_URL=""
           REQ0=$(jq -r '.inputs.request // .client_payload.request // ""' "$GITHUB_EVENT_PATH")
@@ -340,11 +344,13 @@ jobs:
             IFS=',' read -ra MS <<< "$LIST"
             local tries=0
             for m in "${MS[@]}"; do
+              [ -n "$used" ] && break
               m="$(printf '%s' "$m" | tr -d ' ')"
               [ -z "$m" ] && continue
-              # One turn has a budget: four models or 25 minutes, whichever comes first. The panel closes a
-              # turn it has not heard from for 35 minutes, so the walk has to stop before that, not after ten
-              # ten-minute attempts.
+              # A model that failed twice in this session is not tried again unless it is all that is left.
+              if [ "${MODEL_FAILS[$m]:-0}" -ge 2 ] && [ "${#MS[@]}" -gt 2 ]; then echo "skipping $m (failed twice)"; continue; fi
+              # One turn has a budget: four models or 25 minutes, whichever comes first, and each attempt gets a
+              # fraction of it so a hanging model cannot eat the whole turn.
               tries=$((tries+1))
               if [ "$tries" -gt 4 ] || [ $(( $(date +%s) - tstart )) -gt 1500 ]; then
                 echo "turn budget reached"; break
@@ -358,12 +364,13 @@ jobs:
               api /log "$(jq -n --arg id "$PANEL_RUN" --arg log "$(tail -c 4000 "$AT")" '{id:$id,log:$log}')" >/dev/null
               local SESS=()
               [ -n "$SESSION_ID" ] && SESS=(--session "$SESSION_ID")
-              PANEL_KEY="${PANEL_RUN}.${TID}" timeout -k 10 600 opencode run --standalone --auto --archived "${SESS[@]}" --model "$m" --agent "$AGENT" --format json "$FULL" \
+              PANEL_KEY="${PANEL_RUN}.${TID}" timeout -k 10 "$ATTEMPT_CAP" opencode run --standalone --auto --archived "${SESS[@]}" --model "$m" --agent "$AGENT" --format json "$FULL" \
                 2> "$RUNNER_TEMP/agent.err" | tee "$RUNNER_TEMP/agent.ndjson" | PANEL_KEY="${PANEL_RUN}.${TID}" node "$RUNNER_TEMP/forward.js"
               rc=${PIPESTATUS[0]}
               printf '%s %s rc=%s after %ss\n' "$(date -u +%H:%M:%SZ)" "$m" "$rc" "$(( $(date +%s) - ASTART ))" >> "$AT"
               api /log "$(jq -n --arg id "$PANEL_RUN" --arg log "$(tail -c 4000 "$AT")" '{id:$id,log:$log}')" >/dev/null
               if [ "$rc" = "0" ]; then used="$m"; break; fi
+              MODEL_FAILS[$m]=$(( ${MODEL_FAILS[$m]:-0} + 1 ))
               if [ "$rc" = "124" ]; then echo "$m timed out"; else
                 MS_W=$(grep -o '"retryAfterMs":[0-9]*' "$RUNNER_TEMP/agent.ndjson" 2>/dev/null | head -1 | cut -d: -f2)
                 [ -n "$MS_W" ] && waitm=$(( MS_W / 60000 ))
