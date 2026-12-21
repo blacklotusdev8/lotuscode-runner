@@ -275,7 +275,7 @@ jobs:
           # A model that never starts answering must not hold the turn for the whole ceiling. His good turns
           # first speak within 4-8s, so a minute and a half of silence is a dead queue, not slow work. A model
           # that IS emitting keeps the full ATTEMPT_CAP.
-          WATCHDOG_NO_OUTPUT=${WATCHDOG_NO_OUTPUT:-90}
+          WATCHDOG_NO_OUTPUT=${WATCHDOG_NO_OUTPUT:-5}
           # What a turn falls back to when the model asked for by name gives up: the three fastest measured free
           # models, fastest first.
           FALLBACK_LIST="opencode/hy4-flash-free,opencode/mimo-v2.6-flash-free"
