@@ -272,9 +272,13 @@ jobs:
           # mid-work and the reply was a fragment. The 25 minute turn budget is what bounds a hanging model, and a
           # model that fails twice in a session is not tried again.
           ATTEMPT_CAP=600
+          # A model that never starts answering must not hold the turn for the whole ceiling. His good turns
+          # first speak within 4-8s, so a minute and a half of silence is a dead queue, not slow work. A model
+          # that IS emitting keeps the full ATTEMPT_CAP.
+          WATCHDOG_NO_OUTPUT=${WATCHDOG_NO_OUTPUT:-90}
           # What a turn falls back to when the model asked for by name gives up: the three fastest measured free
           # models, fastest first.
-          FALLBACK_LIST="opencode/deepseek-v4.1-flash-free,opencode/hy4-flash-free"
+          FALLBACK_LIST="opencode/hy4-flash-free,opencode/mimo-v2.6-flash-free"
           declare -A MODEL_FAILS=()
           TURNS=0; LAST_RC=1; LAST_MODEL=""; ENDED=""
           PR_URL=""
@@ -404,9 +408,37 @@ jobs:
               api /log "$(jq -n --arg id "$PANEL_RUN" --arg log "$(tail -c 4000 "$AT")" '{id:$id,log:$log}')" >/dev/null
               local SESS=()
               [ -n "$SESSION_ID" ] && SESS=(--session "$SESSION_ID")
+              # opencode's stream opens with a step_start line even when the model never answers, so "has it
+              # produced output" means a text, reasoning or tool event - not just bytes in the file.
+              : > "$RUNNER_TEMP/agent.ndjson"
               PANEL_KEY="${PANEL_RUN}.${TID}" timeout -k 10 "$ATTEMPT_CAP" opencode run --standalone --auto --archived "${SESS[@]}" "${ATTACH[@]}" --model "$m" --agent "$AGENT" --format json "$FULL" \
-                2> "$RUNNER_TEMP/agent.err" | tee "$RUNNER_TEMP/agent.ndjson" | PANEL_KEY="${PANEL_RUN}.${TID}" node "$RUNNER_TEMP/forward.js"
-              rc=${PIPESTATUS[0]}
+                2> "$RUNNER_TEMP/agent.err" > "$RUNNER_TEMP/agent.ndjson" &
+              local OCPID=$!
+              ( tail -f -n +1 "$RUNNER_TEMP/agent.ndjson" 2>/dev/null | PANEL_KEY="${PANEL_RUN}.${TID}" node "$RUNNER_TEMP/forward.js" ) >/dev/null 2>&1 &
+              local TAILPID=$!
+              rm -f "$RUNNER_TEMP/watchdog.txt"
+              ( while kill -0 "$OCPID" 2>/dev/null; do
+                  sleep 5
+                  local EL=$(( $(date +%s) - ASTART ))
+                  if grep -qE '"type":"(text|reasoning|tool|step_finish)' "$RUNNER_TEMP/agent.ndjson" 2>/dev/null; then
+                    printf '%s %s first output after %ss\n' "$(date -u +%H:%M:%SZ)" "$m" "$EL" >> "$AT"
+                    break
+                  fi
+                  if [ "$EL" -ge "$WATCHDOG_NO_OUTPUT" ]; then
+                    printf '%s %s produced nothing in %ss, moving to the next model (watchdog)\n' "$(date -u +%H:%M:%SZ)" "$m" "$EL" >> "$AT"
+                    printf '%s' "$EL" > "$RUNNER_TEMP/watchdog.txt"
+                    kill -TERM "$OCPID" 2>/dev/null
+                    break
+                  fi
+                done ) &
+              local WDPID=$!
+              wait "$OCPID"; rc=$?
+              kill "$WDPID" "$TAILPID" 2>/dev/null || true
+              wait "$WDPID" "$TAILPID" 2>/dev/null || true
+              if [ -f "$RUNNER_TEMP/watchdog.txt" ]; then
+                printf '%s %s moved on by the watchdog after %ss with no output\n' "$(date -u +%H:%M:%SZ)" "$m" "$(( $(date +%s) - ASTART ))" >> "$AT"
+                rm -f "$RUNNER_TEMP/watchdog.txt"
+              fi
               local AELAPSED=$(( $(date +%s) - ASTART ))
               # 124 is ambiguous: our `timeout` kills the process with it, and opencode exits with it itself when
               # its model request gives up. Ours can only land at the ceiling, so anything much earlier is the
