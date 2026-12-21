@@ -48,7 +48,7 @@ on:
         description: "Free opencode model ids, comma-separated; the first that answers is used"
         required: false
         type: string
-        default: opencode/deepseek-v4.1-flash-free,opencode/nemotron-3.5-super-vl-free,opencode/hy4-flash-free,opencode/mimo-v2.6-flash-free,opencode/muse-ember-1.1-free,opencode/flint-v1.1-free,opencode/nemotron-3.5-lightning-free,opencode/iceman-free,opencode/big-pickle,opencode/subq-savant-1.4-free
+        default: opencode/deepseek-v4.1-flash-free,opencode/hy4-flash-free,opencode/mimo-v2.6-flash-free
       context:
         description: "Earlier turns of this conversation, sent with the message so the agent remembers them"
         required: false
@@ -116,7 +116,9 @@ env:
   TARGET_REPO: ${{ inputs.repo || github.event.client_payload.repo || 'lotuscode-apps' }}
   SINK_REPO: ${{ vars.SINK_REPO || 'siacode-logs' }}
   BASE_REF: ${{ inputs.ref || github.event.client_payload.ref || 'main' }}
-  MODEL: ${{ inputs.model || github.event.client_payload.model || 'opencode/deepseek-v4.1-flash-free,opencode/nemotron-3.5-super-vl-free,opencode/hy4-flash-free,opencode/mimo-v2.6-flash-free' }}
+  # Only the free models whose provider keeps nothing: deepseek, hy4 and mimo. The ones that retain or may
+  # train on what they are sent are still in the panel's picker, but nothing falls into them by itself.
+  MODEL: ${{ inputs.model || github.event.client_payload.model || 'opencode/deepseek-v4.1-flash-free,opencode/hy4-flash-free,opencode/mimo-v2.6-flash-free' }}
   AGENT: ${{ inputs.agent || github.event.client_payload.agent || 'build' }}
   MODEL_MODE: ${{ inputs.model_mode || github.event.client_payload.model_mode || 'auto' }}
   OPENCODE_VERSION: "2.6.4"
@@ -272,7 +274,7 @@ jobs:
           ATTEMPT_CAP=600
           # What a turn falls back to when the model asked for by name gives up: the three fastest measured free
           # models, fastest first.
-          FALLBACK_LIST="opencode/subq-savant-1.4-free,opencode/muse-ember-1.1-free,opencode/deepseek-v4.1-flash-free"
+          FALLBACK_LIST="opencode/deepseek-v4.1-flash-free,opencode/hy4-flash-free"
           declare -A MODEL_FAILS=()
           TURNS=0; LAST_RC=1; LAST_MODEL=""; ENDED=""
           PR_URL=""
