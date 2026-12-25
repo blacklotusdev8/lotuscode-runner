@@ -123,12 +123,13 @@ jobs:
           PANEL_SECRET: ${{ secrets.PANEL_SECRET_V2 }}
           GH_RUN_ID: ${{ github.run_id }}
           GH_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          PANEL_SESSION: ${{ inputs.session || github.event.client_payload.session || '' }}
         run: |
           exec >> "$RUNNER_TEMP/ci.log" 2>&1
           if [ -z "$PANEL_BASE" ] || [ -z "$PANEL_SECRET" ] || [ -z "$PANEL_RUN_ID" ]; then echo "panel not configured"; exit 0; fi
           PANEL="${PANEL_BASE%/}"
           BODY=$(jq -n --arg id "$PANEL_RUN_ID" --arg gh "$GH_RUN_ID" --arg url "$GH_RUN_URL" \
-            '{id:$id,state:"running",github_run_id:$gh,github_run_url:$url,phase:"runner"}')
+            '{id:$id,state:"running",github_run_id:$gh,github_run_url:$url,phase:"runner",session:env.PANEL_SESSION}')
           CODE=$(curl -s --max-time 15 -o /dev/null -w '%{http_code}' -X POST "$PANEL/api/status" \
             -H "X-Panel-Secret: $PANEL_SECRET" -H 'content-type: application/json' --data-binary "$BODY" || true)
           echo "panel start: ${CODE:-failed}"
@@ -230,48 +231,41 @@ jobs:
           }
           JSON
 
-      - name: Agent
+      - name: Agent session
         id: agent
         env:
           PANEL: ${{ github.event.client_payload.panel_url || inputs.panel_url || vars.PANEL_URL_V2 || '' }}
           PANEL_SECRET: ${{ secrets.PANEL_SECRET_V2 }}
           PANEL_RUN: ${{ inputs.panel_run || github.event.client_payload.panel_run || '' }}
-          SESSION_IN: ${{ inputs.session || github.event.client_payload.session || '' }}
+          PANEL_SESSION: ${{ inputs.session || github.event.client_payload.session || '' }}
+          TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
         run: |
           exec >> "$RUNNER_TEMP/ci.log" 2>&1
           set +e
+          PANEL="${PANEL%/}"
           START_EPOCH=$(date +%s)
+          # A GitHub Actions job dies at six hours. End the session ourselves at 5h45m so the last turn
+          # still gets to report and the panel learns why; the next message opens a fresh session.
+          CAP_SECONDS=20700
           REQUEST=$(jq -r '.inputs.request // .client_payload.request // ""' "$GITHUB_EVENT_PATH")
           CONTEXT=$(jq -r '.inputs.context // .client_payload.context // ""' "$GITHUB_EVENT_PATH")
-          if [ -n "$CONTEXT" ]; then REQUEST=$(printf 'Earlier in this conversation:\n%s\nNew message from the user:\n%s' "$CONTEXT" "$REQUEST"); fi
-          IFS=',' read -ra MODELS <<< "$MODEL"
-          # A picked model is the only model: no silent substitution, a refusal fails the run.
-          if [ "${MODEL_MODE:-auto}" = "exact" ]; then MODELS=("$MODEL"); fi
-          rc=1; USED=""; WAIT_MIN=""
+          RUN_ID="$PANEL_RUN"
+          SESSION="$PANEL_SESSION"
+          MODEL_LIST="$MODEL"
+          AGENT_NAME="$AGENT"
+          TURNS=0
+          USED=""
+          rc=1
+          OPENCODE_SESSION=""
+          BRANCH="agent/session-${SESSION:-$GITHUB_RUN_ID}"
           : > "$RUNNER_TEMP/attempts.txt"
+          echo "session=${SESSION:-none} first_run=${RUN_ID:-none}"
 
-          # While the agent works, tell the panel we are still alive (heartbeat every 20s). The trap stops the
-          # loop when this step ends, whether it succeeds or fails.
-          HB_PID=""
-          PANEL_OFF=1
-          if [ -n "$PANEL" ] && [ -n "$PANEL_SECRET" ] && [ -n "$PANEL_RUN" ]; then
-            PANEL="${PANEL%/}"
-            PANEL_OFF=0
-            (
-              while true; do
-                sleep 20
-                curl -s --max-time 10 -o /dev/null -X POST "$PANEL/api/heartbeat" \
-                  -H "X-Panel-Secret: $PANEL_SECRET" -H 'content-type: application/json' \
-                  --data-binary "$(jq -n --arg id "$PANEL_RUN" '{id:$id}')" || true
-              done
-            ) &
-            HB_PID=$!
-            trap 'kill "$HB_PID" 2>/dev/null || true' EXIT
-          fi
+          api() { curl -s --max-time 30 -X POST "$PANEL$1" -H "X-Panel-Secret: $PANEL_SECRET" -H 'content-type: application/json' --data-binary "$2"; }
+          api_file() { curl -s --max-time 30 -X POST "$PANEL$1" -H "X-Panel-Secret: $PANEL_SECRET" -H 'content-type: application/json' --data-binary "@$2"; }
 
-          # Forwards parsed NDJSON events to the panel as they arrive, batched (60 events or 400 KB, at most
-          # 800ms apart). Parsed objects are JSON-encoded once per batch. Short timeout, silent; a missing panel
-          # never stalls the agent because stdin is always drained.
+          # Forwards parsed NDJSON events to the panel as they arrive: 60 events, 400 KB or 800 ms,
+          # whichever comes first. The 800 ms is the only added latency and it is not visible.
           cat > "$RUNNER_TEMP/forward.js" <<'JS'
           const P = (process.env.PANEL || "").replace(/\/+$/, "");
           const S = process.env.PANEL_SECRET || "";
@@ -349,44 +343,140 @@ jobs:
           process.stdin.on("error", finish);
           JS
 
-          for m in "${MODELS[@]}"; do
-            m="$(printf '%s' "$m" | tr -d ' ')"
-            [ -z "$m" ] && continue
-            echo "--- $m"
-            if [ "$PANEL_OFF" = "0" ]; then
-              curl -s --max-time 10 -o /dev/null -X POST "$PANEL/api/status" \
-                -H "X-Panel-Secret: $PANEL_SECRET" -H 'content-type: application/json' \
-                --data-binary "$(jq -n --arg id "$PANEL_RUN" --arg m "$m" '{id:$id,state:"running",phase:"model",model:$m}')" || true
+          # One commit per turn on the session branch, and one pull request per session. A turn that
+          # changes nothing commits nothing.
+          publish_turn() {
+            [ -z "$(git status --porcelain)" ] && return 0
+            git checkout -q -B "$BRANCH" 2>/dev/null || git checkout -q "$BRANCH"
+            git add -A
+            DEL=$(git diff --cached --diff-filter=D --name-only | wc -l)
+            if [ "$DEL" -gt 5 ]; then echo "refusing: $DEL deletions"; git reset -q; return 1; fi
+            git commit -q -m "agent: session ${SESSION:-$GITHUB_RUN_ID} turn ${TURNS}"
+            git push -q "https://x-access-token:${TOKEN}@github.com/blacklotusdev8/${TARGET_REPO}.git" "HEAD:refs/heads/${BRANCH}" || return 1
+            echo "pushed turn ${TURNS} to ${BRANCH}"
+            if [ -z "$PR_URL" ]; then
+              {
+                echo "## What the agent did"
+                echo
+                head -c 5000 "$RUNNER_TEMP/agent.txt" 2>/dev/null || echo "(no report)"
+                echo
+                echo "---"
+                echo "Live stream, report and raw log: in the private panel (behind the login)."
+                echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+              } > "$RUNNER_TEMP/pr-body.md"
+              PR_URL=$(gh pr create --repo "blacklotusdev8/${TARGET_REPO}" --base "$BASE_REF" --head "$BRANCH" \
+                --title "agent: session ${SESSION:-$GITHUB_RUN_ID}" --body-file "$RUNNER_TEMP/pr-body.md" 2>>"$RUNNER_TEMP/ci.log" | tail -1)
+              echo "pr=${PR_URL:-none}"
             fi
-            FULL_REQUEST="$(printf '%s\n\n%s' "$REQUEST" "When you are done, end with a short report for someone reading this on a phone: what you changed and why, file by file, in plain language and in the language of the request above. No diff, no code blocks, no file contents, no credentials.")"
-            : > "$RUNNER_TEMP/agent.ndjson"
-            SESS_ARGS=()
-            if [ -n "$SESSION_IN" ]; then SESS_ARGS=(--session "$SESSION_IN"); fi
-            # --thinking makes opencode emit reasoning events alongside text, tool_use and step_finish.
-            opencode run --standalone --auto --archived "${SESS_ARGS[@]}" --model "$m" --agent "$AGENT" --thinking --format json "$FULL_REQUEST" \
-              2> "$RUNNER_TEMP/agent.err" | tee "$RUNNER_TEMP/agent.ndjson" | node "$RUNNER_TEMP/forward.js"
-            rc=${PIPESTATUS[0]}
-            if [ "$rc" = "0" ]; then USED="$m"; echo "$m|answered|" >> "$RUNNER_TEMP/attempts.txt"; break; fi
-            MS=$(grep -o '"retryAfterMs":[0-9]*' "$RUNNER_TEMP/agent.ndjson" 2>/dev/null | head -1 | cut -d: -f2)
-            if [ -n "$MS" ]; then WAIT_MIN=$(( MS / 60000 )); fi
-            echo "$m|refused|${WAIT_MIN:-}" >> "$RUNNER_TEMP/attempts.txt"
-          done
-          echo "duration_s=$(( $(date +%s) - START_EPOCH ))" >> "$GITHUB_OUTPUT"
-          echo "ndjson_bytes=$(wc -c < "$RUNNER_TEMP/agent.ndjson" 2>/dev/null || echo 0)" >> "$GITHUB_OUTPUT"
-          # The session id is what lets the next chat message continue this conversation.
-          SESSION_ID=$(jq -r '(.sessionID // .part.sessionID // .data.sessionID // empty) | select(type == "string" and length > 0)' "$RUNNER_TEMP/agent.ndjson" 2>/dev/null | head -1)
-          echo "session_id=$SESSION_ID" >> "$GITHUB_OUTPUT"
-          echo "model_used=$USED" >> "$GITHUB_OUTPUT"
-          echo "rc=$rc" >> "$GITHUB_OUTPUT"
-          echo "wait_min=$WAIT_MIN" >> "$GITHUB_OUTPUT"
-          # part.text is a delta, so the report is the concatenation of every text delta. -j avoids adding
-          # newlines between deltas. Keep the last 6000 bytes so the report fits comfortably in the payload.
-          jq -j 'select(.type=="text") | .part.text // empty' "$RUNNER_TEMP/agent.ndjson" 2>/dev/null | tail -c 6000 > "$RUNNER_TEMP/agent.txt" || true
+            return 0
+          }
 
-      # THE ONE PLACE TELEGRAM GOES. When he sends a bot token, store it as the Actions secret
-      # TELEGRAM_BOT_TOKEN and set telegram_chat on the dispatch (or paste the chat id into the Run workflow
-      # form). Nothing else changes: this step sends the report text and the run link, and it stays silent
-      # until the secret exists.
+          while :; do
+            TURNS=$((TURNS+1))
+            echo "=== turn ${TURNS} run=${RUN_ID:-none}"
+
+            # While the turn runs, tell the panel the session is alive. The panel treats a silent
+            # session as gone, and one model attempt can take ten minutes.
+            HB_PID=""
+            if [ -n "$PANEL" ] && [ -n "$PANEL_SECRET" ] && [ -n "$SESSION" ]; then
+              (
+                while true; do
+                  sleep 20
+                  api /api/session/beat "$(jq -n --arg s "$SESSION" --arg r "$RUN_ID" '{session:$s, run:$r}')" > /dev/null || true
+                done
+              ) &
+              HB_PID=$!
+            fi
+
+            FULL="$REQUEST"
+            if [ -n "$CONTEXT" ]; then FULL="$(printf 'Earlier in this conversation:\n%s\nNew message from the user:\n%s' "$CONTEXT" "$REQUEST")"; fi
+            FULL="$(printf '%s\n\n%s' "$FULL" "When you are done, end with a short report for someone reading this on a phone: what you changed and why, file by file, in plain language and in the language of the request above. No diff, no code blocks, no file contents, no credentials.")"
+            : > "$RUNNER_TEMP/agent.ndjson"
+            : > "$RUNNER_TEMP/agent.txt"
+            USED=""
+            rc=1
+            IFS=',' read -ra MODELS <<< "$MODEL_LIST"
+            for m in "${MODELS[@]}"; do
+              m="$(printf '%s' "$m" | tr -d ' ')"
+              [ -z "$m" ] && continue
+              echo "--- $m"
+              if [ -n "$PANEL" ] && [ -n "$PANEL_SECRET" ] && [ -n "$RUN_ID" ]; then
+                api /api/status "$(jq -n --arg id "$RUN_ID" --arg m "$m" '{id:$id,state:"running",phase:"model",model:$m}')" > /dev/null || true
+              fi
+              SESS_ARGS=()
+              [ -n "$OPENCODE_SESSION" ] && SESS_ARGS=(--session "$OPENCODE_SESSION")
+              PANEL_RUN="$RUN_ID" timeout -k 10 1500 opencode run --standalone --auto --archived "${SESS_ARGS[@]}" \
+                --model "$m" --agent "$AGENT_NAME" --thinking --format json "$FULL" \
+                2> "$RUNNER_TEMP/agent.err" | tee "$RUNNER_TEMP/agent.ndjson" | PANEL_RUN="$RUN_ID" node "$RUNNER_TEMP/forward.js"
+              rc=${PIPESTATUS[0]}
+              if [ "$rc" = "0" ]; then USED="$m"; echo "$m|answered|" >> "$RUNNER_TEMP/attempts.txt"; break; fi
+              MS=$(grep -o '"retryAfterMs":[0-9]*' "$RUNNER_TEMP/agent.ndjson" 2>/dev/null | head -1 | cut -d: -f2)
+              WAIT_MIN=""; [ -n "$MS" ] && WAIT_MIN=$(( MS / 60000 ))
+              echo "$m|refused|${WAIT_MIN:-}" >> "$RUNNER_TEMP/attempts.txt"
+            done
+            [ -n "$HB_PID" ] && kill "$HB_PID" 2>/dev/null || true
+            [ -n "$HB_PID" ] && wait "$HB_PID" 2>/dev/null || true
+
+            # opencode session id: what lets the next turn remember this one.
+            SID=$(jq -r '(.sessionID // .part.sessionID // .data.sessionID // empty) | select(type == "string" and length > 0)' "$RUNNER_TEMP/agent.ndjson" 2>/dev/null | head -1)
+            [ -n "$SID" ] && OPENCODE_SESSION="$SID"
+            jq -j 'select(.type=="text") | .part.text // empty' "$RUNNER_TEMP/agent.ndjson" 2>/dev/null | tail -c 6000 > "$RUNNER_TEMP/agent.txt" || true
+            NBYTES=$(wc -c < "$RUNNER_TEMP/agent.ndjson" 2>/dev/null || echo 0)
+
+            # The turn's outcome goes to the panel before anything else, so the UI settles even if the
+            # session ends right here.
+            if [ -n "$PANEL" ] && [ -n "$PANEL_SECRET" ] && [ -n "$RUN_ID" ]; then
+              STATE=ok; [ "$rc" = "0" ] || STATE=failed
+              : > "$RUNNER_TEMP/tx.json"; head -c 400000 "$RUNNER_TEMP/agent.ndjson" > "$RUNNER_TEMP/tx.json" 2>/dev/null || true
+              jq -n --arg id "$RUN_ID" --arg req "$REQUEST" --arg model "${USED:-}" --arg state "$STATE" \
+                --arg finished "$(date -u +%FT%TZ)" --rawfile report "$RUNNER_TEMP/agent.txt" \
+                --arg branch "${BRANCH:-}" --arg pr "${PR_URL:-}" --rawfile tx "$RUNNER_TEMP/tx.json" \
+                --argjson dur "$(( $(date +%s) - START_EPOCH ))" --argjson tbytes "${NBYTES:-0}" --arg session "${OPENCODE_SESSION:-}" \
+                --rawfile attempts "$RUNNER_TEMP/attempts.txt" \
+                --arg gh "${GITHUB_RUN_ID:-}" --arg ghurl "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+                '{id:$id,request:$req,model:$model,state:$state,finished:$finished,report:$report,branch:$branch,pr:$pr,transcript:$tx,duration:$dur,transcript_bytes:$tbytes,session:$session,attempts:$attempts,github_run_id:$gh,github_run_url:$ghurl}' \
+                > "$RUNNER_TEMP/report-body.json"
+              api_file /api/report "$RUNNER_TEMP/report-body.json" > /dev/null || true
+            fi
+
+            publish_turn || echo "publish failed for turn ${TURNS}"
+
+            # ---- next turn, or stop ----
+            if [ -z "$SESSION" ] || [ -z "$PANEL" ] || [ -z "$PANEL_SECRET" ]; then break; fi
+            ELAPSED=$(( $(date +%s) - START_EPOCH ))
+            if [ "$ELAPSED" -ge "$CAP_SECONDS" ]; then
+              echo "session cap reached after ${ELAPSED}s"
+              api /api/session/end "$(jq -n --arg s "$SESSION" --arg r "GitHub ends a job at six hours; this session ran ${TURNS} turns. Send a message to start a fresh one." '{session:$s, reason:$r}')" > /dev/null || true
+              break
+            fi
+            RESP=$(api /api/session/next "$(jq -n --arg s "$SESSION" '{session:$s}')")
+            ACTION=$(printf '%s' "$RESP" | jq -r '.action // "wait"' 2>/dev/null)
+            echo "next: ${ACTION}"
+            case "$ACTION" in
+              turn)
+                RUN_ID=$(printf '%s' "$RESP" | jq -r '.run // ""')
+                REQUEST=$(printf '%s' "$RESP" | jq -r '.request // ""')
+                CONTEXT=$(printf '%s' "$RESP" | jq -r '.context // ""')
+                MODEL_LIST=$(printf '%s' "$RESP" | jq -r '.model // ""')
+                AGENT_NAME=$(printf '%s' "$RESP" | jq -r '.agent // "build"')
+                ;;
+              stop)
+                echo "session stopped: $(printf '%s' "$RESP" | jq -r '.reason // ""')"
+                break
+                ;;
+              *)
+                sleep 2
+                ;;
+            esac
+          done
+
+          echo "turns=$TURNS" >> "$GITHUB_OUTPUT"
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "model_used=$USED" >> "$GITHUB_OUTPUT"
+          echo "session=$SESSION" >> "$GITHUB_OUTPUT"
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+          echo "pr=$PR_URL" >> "$GITHUB_OUTPUT"
+
       - name: Telegram (inactive until TELEGRAM_BOT_TOKEN exists)
         if: always()
         env:
@@ -471,17 +561,9 @@ jobs:
           if [ -f "$RUNNER_TEMP/agent.ndjson" ]; then head -c "$CAP" "$RUNNER_TEMP/agent.ndjson" > "$RUNNER_TEMP/tx.json" 2>/dev/null || true; fi
           : > "$RUNNER_TEMP/attempts.payload.txt"; [ -f "$RUNNER_TEMP/attempts.txt" ] && cp "$RUNNER_TEMP/attempts.txt" "$RUNNER_TEMP/attempts.payload.txt"
           echo "transcript bytes sent: $(wc -c < "$RUNNER_TEMP/tx.json") of ${NBYTES:-0}"
-          jq -n --arg id "$PANEL_RUN" --arg req "$REQ" --arg model "${MODEL_USED:-}" --arg state "$STATE" \
-            --arg finished "$(date -u +%FT%TZ)" --rawfile report "$RUNNER_TEMP/report.txt" \
-            --arg branch "${BRANCH_NAME:-}" --arg pr "${PR_URL:-}" --rawfile tx "$RUNNER_TEMP/tx.json" \
-            --argjson dur "${DURATION:-0}" --argjson tbytes "${NBYTES:-0}" --arg session "${SESSION_ID:-}" \
-            --rawfile attempts "$RUNNER_TEMP/attempts.payload.txt" \
-            --arg gh "${GITHUB_RUN_ID:-}" --arg ghurl "$GH_RUN_URL" \
-            '{id:$id,request:$req,model:$model,state:$state,finished:$finished,report:$report,branch:$branch,pr:$pr,transcript:$tx,duration:$dur,transcript_bytes:$tbytes,session:$session,attempts:$attempts,github_run_id:$gh,github_run_url:$ghurl}' \
-            > "$RUNNER_TEMP/report-body.json"
-          CODE=$(curl -s --max-time 30 -o /dev/null -w '%{http_code}' -X POST "$PANEL/api/report" \
-            -H "X-Panel-Secret: $PANEL_SECRET" -H 'content-type: application/json' --data-binary "@$RUNNER_TEMP/report-body.json" || true)
-          echo "panel: ${CODE:-failed}"
+          # Each turn already posted its own report from the session loop; this step only ships the
+          # raw log, so the last turn's report is never overwritten by a second POST.
+          echo "report posted per turn by the session loop"
           # The raw log lives with the panel (private, behind the login), because the work repo can be public.
           tail -c 400000 "$RUNNER_TEMP/ci.log" > "$RUNNER_TEMP/log-tail.txt" 2>/dev/null || : > "$RUNNER_TEMP/log-tail.txt"
           jq -n --arg id "$PANEL_RUN" --rawfile log "$RUNNER_TEMP/log-tail.txt" '{id:$id,log:$log}' > "$RUNNER_TEMP/log-body.json"
