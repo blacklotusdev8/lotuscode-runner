@@ -87,7 +87,7 @@ on:
         type: string
         default: ""
   repository_dispatch:
-    types: [opencode-request]
+    types: [opencode-request-v2]
 
 permissions:
   contents: read
